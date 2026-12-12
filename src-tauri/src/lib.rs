@@ -1,0 +1,393 @@
+use pulldown_cmark::{html as cmark_html, Options, Parser};
+use rbook::epub::rewrite::{EpubRewriteOptions, PathRewrite};
+use rbook::epub::Epub;
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use tauri::{AppHandle, Manager, State};
+
+#[derive(Serialize, Clone)]
+struct Resource {
+    href: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct PageData {
+    html: String,
+    resources: Vec<Resource>,
+}
+
+#[derive(Serialize)]
+struct EpubInfo {
+    total: usize,
+    chapters: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct LinkTarget {
+    index: usize,
+    anchor: Option<String>,
+}
+
+struct Chapter {
+    title: String,
+    href: String,
+}
+
+struct LoadedEpub {
+    epub: Epub,
+    chapters: Vec<Chapter>,
+}
+
+struct EpubState {
+    epub: Mutex<Option<LoadedEpub>>,
+}
+
+fn mime_from_path(path: &str) -> String {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "css" => "text/css",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn refs_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:src|href)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')]+)["']?\s*\)|@import\s+["']([^"']+)["']"#,
+        )
+        .unwrap()
+    })
+}
+
+fn extract_refs(text: &str) -> Vec<String> {
+    refs_re()
+        .captures_iter(text)
+        .filter_map(|c| {
+            c.get(1)
+                .or_else(|| c.get(2))
+                .or_else(|| c.get(3))
+                .map(|m| m.as_str().to_string())
+        })
+        .collect()
+}
+
+fn skippable(href: &str) -> bool {
+    href.is_empty()
+        || href.starts_with('#')
+        || href.starts_with("http://")
+        || href.starts_with("https://")
+        || href.starts_with("data:")
+        || href.starts_with("mailto:")
+        || href.ends_with(".xhtml")
+        || href.ends_with(".html")
+}
+
+fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn resolve_href(base: &str, rel: &str) -> String {
+    let rel = rel
+        .split(|c| c == '?' || c == '#')
+        .next()
+        .unwrap_or(rel)
+        .trim();
+    if rel.is_empty() || rel.starts_with('/') {
+        normalize_path(rel)
+    } else {
+        let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        normalize_path(&format!("{dir}/{rel}"))
+    }
+}
+
+// 对比用：固定字符数分页函数暂时停用（下面调用处已注释）。
+// 恢复时取消 `open_epub` / `get_epub_page` 里的分页注释，并把 state 改回
+// `Mutex<Option<LoadedEpub>>`，其中 LoadedEpub { epub, pages: Vec<String> }。
+#[allow(dead_code)]
+fn split_html(html: &str, target: usize) -> Vec<String> {
+    const CUTS: [&str; 9] = [
+        "</p>", "</div>", "</li>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>",
+    ];
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut search = 0usize;
+    while search < html.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for tag in CUTS {
+            if let Some(offset) = html[search..].find(tag) {
+                let pos = search + offset;
+                if best.map_or(true, |(p, _)| pos < p) {
+                    best = Some((pos, tag.len()));
+                }
+            }
+        }
+        match best {
+            Some((pos, len)) => {
+                let end = pos + len;
+                if end - start >= target {
+                    chunks.push(html[start..end].to_string());
+                    start = end;
+                }
+                search = end;
+            }
+            None => break,
+        }
+    }
+    if start < html.len() {
+        chunks.push(html[start..].to_string());
+    }
+    if chunks.is_empty() {
+        chunks.push(html.to_string());
+    }
+    chunks
+}
+
+fn toc_labels(epub: &Epub) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(root) = epub.toc().contents() {
+        for entry in root.flatten() {
+            let Some(raw) = entry.href_raw() else {
+                continue;
+            };
+            let raw = raw.to_string();
+            let path = raw
+                .split(|c| c == '#' || c == '?')
+                .next()
+                .unwrap_or("");
+            let file = path.rsplit('/').next().unwrap_or(path);
+            if !file.is_empty() {
+                map.entry(file.to_string())
+                    .or_insert_with(|| entry.label().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn collect_epub_resources(epub: &Epub, html: &str) -> Result<Vec<Resource>, String> {
+    let mut queue: Vec<String> = extract_refs(html)
+        .into_iter()
+        .map(|r| resolve_href("/", &r))
+        .filter(|r| !skippable(r))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    while let Some(href) = queue.pop() {
+        if !seen.insert(href.clone()) {
+            continue;
+        }
+        let Some(entry) = epub.manifest().by_href(&href) else {
+            continue;
+        };
+        let mime = entry.media_type().to_string();
+        let bytes = entry.read_bytes().map_err(|e| e.to_string())?;
+
+        if mime.contains("css") {
+            let css = String::from_utf8_lossy(&bytes);
+            for r in extract_refs(&css) {
+                let resolved = resolve_href(&href, &r);
+                if !skippable(&resolved) {
+                    queue.push(resolved);
+                }
+            }
+        }
+        out.push(Resource { href, mime, bytes });
+    }
+
+    Ok(out)
+}
+
+// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+#[tauri::command]
+fn greet(name: &str) -> String {
+    format!("Hello, {}! You've been greeted from Rust!", name)
+}
+
+#[tauri::command]
+fn allow_asset(app: AppHandle, path: String) -> Result<(), String> {
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_markdown(path: String) -> Result<PageData, String> {
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    let parser = Parser::new_ext(&text, options);
+    let mut html = String::new();
+    cmark_html::push_html(&mut html, parser);
+
+    let base = Path::new(&path).parent().unwrap_or_else(|| Path::new(""));
+    let mut resources = Vec::new();
+    let mut seen = HashSet::new();
+    for href in extract_refs(&html) {
+        if skippable(&href) {
+            continue;
+        }
+        let rel = href
+            .split(|c| c == '?' || c == '#')
+            .next()
+            .unwrap_or(&href);
+        let full: PathBuf = base.join(rel);
+        let key = full.to_string_lossy().to_string();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let bytes = fs::read(&full).map_err(|e| e.to_string())?;
+        resources.push(Resource {
+            href,
+            mime: mime_from_path(&key),
+            bytes,
+        });
+    }
+
+    Ok(PageData { html, resources })
+}
+
+#[tauri::command]
+fn open_epub(path: String, state: State<'_, EpubState>) -> Result<EpubInfo, String> {
+    let epub = Epub::open(path.as_str()).map_err(|e| e.to_string())?;
+    let labels = toc_labels(&epub);
+    let mut chapters = Vec::new();
+
+    for (i, spine) in epub.spine().iter().enumerate() {
+        let Some(entry) = spine.manifest_entry() else {
+            continue;
+        };
+        let href = entry.href().to_string();
+        let file = href.rsplit('/').next().unwrap_or(&href);
+        let file = file.split(|c| c == '#' || c == '?').next().unwrap_or(file);
+        let title = labels
+            .get(file)
+            .cloned()
+            .unwrap_or_else(|| format!("第 {} 章", i + 1));
+        chapters.push(Chapter { title, href });
+    }
+
+    let total = chapters.len();
+    let titles: Vec<String> = chapters.iter().map(|c| c.title.clone()).collect();
+    *state.epub.lock().map_err(|e| e.to_string())? = Some(LoadedEpub { epub, chapters });
+    Ok(EpubInfo {
+        total,
+        chapters: titles,
+    })
+}
+
+#[tauri::command]
+fn get_epub_page(index: usize, state: State<'_, EpubState>) -> Result<PageData, String> {
+    let guard = state.epub.lock().map_err(|e| e.to_string())?;
+    let loaded = guard
+        .as_ref()
+        .ok_or_else(|| "No EPUB opened".to_string())?;
+    let chapter = loaded
+        .chapters
+        .get(index)
+        .ok_or_else(|| "Page index out of range".to_string())?;
+
+    let rewrite = EpubRewriteOptions::default().rewrite_paths(PathRewrite::root_relative());
+    let entry = loaded
+        .epub
+        .manifest()
+        .by_href(&chapter.href)
+        .ok_or_else(|| "Chapter not found".to_string())?;
+    let html = entry
+        .read_str_with(&rewrite)
+        .map_err(|e| e.to_string())?;
+
+    // 对比用：固定字符数分页暂时关闭；恢复时把这里的整章 html 换成
+    // 预切分好的 pages[index]（分页逻辑移回 open_epub）。
+    let resources = collect_epub_resources(&loaded.epub, &html)?;
+    Ok(PageData { html, resources })
+}
+
+#[tauri::command]
+fn resolve_epub_link(
+    href: String,
+    from: usize,
+    state: State<'_, EpubState>,
+) -> Result<Option<LinkTarget>, String> {
+    let guard = state.epub.lock().map_err(|e| e.to_string())?;
+    let loaded = guard
+        .as_ref()
+        .ok_or_else(|| "No EPUB opened".to_string())?;
+
+    let mut parts = href.splitn(2, '#');
+    let path = parts.next().unwrap_or("");
+    let anchor = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if path.is_empty() {
+        return Ok(loaded
+            .chapters
+            .get(from)
+            .map(|_| LinkTarget { index: from, anchor }));
+    }
+
+    let base = loaded
+        .chapters
+        .get(from)
+        .map(|c| c.href.as_str())
+        .unwrap_or("/");
+    let target = resolve_href(base, path);
+    Ok(loaded
+        .chapters
+        .iter()
+        .position(|c| c.href == target)
+        .map(|index| LinkTarget { index, anchor }))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(EpubState {
+            epub: Mutex::new(None),
+        })
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            allow_asset,
+            open_markdown,
+            open_epub,
+            get_epub_page,
+            resolve_epub_link
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
