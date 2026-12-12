@@ -1,37 +1,139 @@
 <script>
   import { convertFileSrc, invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
+  import katex from "katex";
+
+  const MARKDOWN_STYLE = `
+    :root { color-scheme: light; }
+    body {
+      margin: 24px auto;
+      max-width: 920px;
+      padding: 0 20px 40px;
+      color: #1f2937;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      line-height: 1.65;
+    }
+    h1, h2, h3 { line-height: 1.3; }
+    a { color: #4f46e5; }
+    blockquote {
+      margin: 16px 0;
+      padding: 4px 16px;
+      border-left: 4px solid #cbd5e1;
+      color: #64748b;
+    }
+    pre {
+      position: relative;
+      margin: 16px 0;
+      padding: 16px 18px;
+      border-radius: 10px;
+      background: #0f172a;
+      color: #e5e7eb;
+      overflow-x: auto;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+    pre::before {
+      content: "CODE";
+      position: absolute;
+      top: 6px;
+      right: 10px;
+      color: #94a3b8;
+      font-size: 10px;
+      letter-spacing: 0.08em;
+    }
+    pre code {
+      padding: 0;
+      border-radius: 0;
+      background: transparent;
+      color: inherit;
+      font-family: "Cascadia Code", "Fira Code", Consolas, "Liberation Mono", monospace;
+      font-size: 13.5px;
+      line-height: 1.55;
+    }
+    :not(pre) > code {
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: #eef2ff;
+      color: #3730a3;
+      font-family: "Cascadia Code", "Fira Code", Consolas, "Liberation Mono", monospace;
+      font-size: 0.92em;
+    }
+    .math-display {
+      display: block;
+      margin: 16px 0;
+      overflow-x: auto;
+      text-align: center;
+    }
+  `;
+
+  /** @param {string} html */
+  function renderMathHtml(html) {
+    const dom = new DOMParser().parseFromString(html, "text/html");
+    dom.querySelectorAll(".math-inline, .math-display").forEach((el) => {
+      const display = el.classList.contains("math-display");
+      const tex = (el.textContent ?? "").replace(
+        /(\\begin\{[bpsv]?matrix\}[\s\S]*?\\end\{[bpsv]?matrix\})/g,
+        (block) => block.replace(/(?<!\\)\\(?=\s)/g, "\\\\")
+      );
+      el.innerHTML = katex.renderToString(tex, {
+        throwOnError: false,
+        displayMode: display,
+      });
+    });
+    return dom.body.innerHTML;
+  }
 
   /**
    * @typedef {{ href: string, mime: string, bytes: number[] }} Resource
    * @typedef {{ html: string, resources: Resource[] }} PageData
    * @typedef {{ total: number, chapters: string[] }} EpubInfo
+   * @typedef {'pdf' | 'epub' | 'md'} Kind
+   * @typedef {{
+   *   id: string, name: string, kind: Kind, path: string,
+   *   pdfUrl: string, html: string, urls: string[],
+   *   epubTotal: number, epubIndex: number, epubChapters: string[],
+   *   pageInput: number, anchor: string,
+   *   frame: HTMLIFrameElement | undefined,
+   *   pageCache: Map<number, PageData>
+   * }} Tab
    */
 
-  let pdfUrl = $state("");
-  let epubHtml = $state("");
-  let epubTotal = $state(0);
-  let epubIndex = $state(0);
-  let epubChapters = $state(/** @type {string[]} */ ([]));
-  let mdHtml = $state("");
-  let mdLoaded = $state(false);
+  let tabs = $state(/** @type {Tab[]} */ ([]));
+  let activeId = $state("");
   let drawerOpen = $state(true);
-  let pageInput = $state(1);
+  let nextId = 1;
 
-  /** @type {HTMLIFrameElement | undefined} */
-  let epubFrame = $state();
+  /** @type {Tab | undefined} */
+  let activeTab = $derived(tabs.find((tab) => tab.id === activeId));
 
-  /** @type {string[]} */
-  let resourceUrls = [];
+  /**
+   * @param {string} name
+   * @param {Kind} kind
+   * @param {string} path
+   * @returns {Tab}
+   */
+  function createTab(name, kind, path) {
+    return {
+      id: `tab-${nextId++}`,
+      name,
+      kind,
+      path,
+      pdfUrl: "",
+      html: "",
+      urls: [],
+      epubTotal: 0,
+      epubIndex: 0,
+      epubChapters: [],
+      pageInput: 1,
+      anchor: "",
+      frame: undefined,
+      pageCache: new Map(),
+    };
+  }
 
-  /** @type {Map<number, PageData>} */
-  let pageCache = new Map();
-
-  let pendingAnchor = "";
-
-  function revokeResources() {
-    for (const url of resourceUrls) URL.revokeObjectURL(url);
-    resourceUrls = [];
+  /** @param {Tab} tab */
+  function releaseUrls(tab) {
+    for (const url of tab.urls) URL.revokeObjectURL(url);
+    tab.urls = [];
   }
 
   /**
@@ -40,39 +142,40 @@
    */
   function injectResources(html, resources) {
     /** @type {Map<string, string>} */
-    const urls = new Map();
+    const map = new Map();
+    /** @type {string[]} */
+    const urls = [];
+
     for (const r of resources) {
       const url = URL.createObjectURL(
         new Blob([new Uint8Array(r.bytes)], { type: r.mime })
       );
-      resourceUrls.push(url);
-      urls.set(r.href, url);
+      urls.push(url);
+      map.set(r.href, url);
     }
 
     for (const r of resources) {
       if (!r.mime.includes("css")) continue;
       let css = new TextDecoder().decode(new Uint8Array(r.bytes));
-      for (const [href, url] of urls) css = css.replaceAll(href, url);
+      for (const [href, url] of map) css = css.replaceAll(href, url);
       const url = URL.createObjectURL(new Blob([css], { type: "text/css" }));
-      resourceUrls.push(url);
-      urls.set(r.href, url);
+      urls.push(url);
+      map.set(r.href, url);
     }
 
-    for (const [href, url] of urls) html = html.replaceAll(href, url);
-    return html;
+    for (const [href, url] of map) html = html.replaceAll(href, url);
+    return { html, urls };
   }
 
-  function resetView() {
-    revokeResources();
-    pageCache.clear();
-    if (pdfUrl.startsWith("blob:")) URL.revokeObjectURL(pdfUrl);
-    pdfUrl = "";
-    epubHtml = "";
-    epubTotal = 0;
-    epubChapters = [];
-    mdHtml = "";
-    mdLoaded = false;
-    pendingAnchor = "";
+  /**
+   * @param {Tab} tab
+   * @param {PageData} page
+   */
+  function renderHtml(tab, page) {
+    releaseUrls(tab);
+    const result = injectResources(page.html, page.resources);
+    tab.html = result.html;
+    tab.urls = result.urls;
   }
 
   async function openFile() {
@@ -83,104 +186,156 @@
     if (typeof path !== "string") return;
 
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
-    if (ext === "pdf") await openPdf(path);
-    else if (ext === "epub") await openEpub(path);
-    else if (ext === "md" || ext === "markdown") await openMarkdown(path);
+    /** @type {Kind | undefined} */
+    let kind;
+    if (ext === "pdf") kind = "pdf";
+    else if (ext === "epub") kind = "epub";
+    else if (ext === "md" || ext === "markdown") kind = "md";
+    if (!kind) return;
+
+    const name = path.split(/[\\/]/).pop() ?? path;
+    tabs.push(createTab(name, kind, path));
+    const tab = tabs[tabs.length - 1];
+    activeId = tab.id;
+
+    try {
+      await openTab(tab);
+    } catch (error) {
+      console.error(error);
+      closeTab(tab.id);
+    }
   }
 
-  /** @param {string} path */
-  async function openPdf(path) {
-    resetView();
-    await invoke("allow_asset", { path });
-    pdfUrl = convertFileSrc(path);
-  }
+  /** @param {Tab} tab */
+  async function openTab(tab) {
+    if (tab.kind === "pdf") {
+      await invoke("allow_asset", { path: tab.path });
+      tab.pdfUrl = convertFileSrc(tab.path);
+      return;
+    }
 
-  /** @param {string} path */
-  async function openEpub(path) {
-    resetView();
-    /** @type {EpubInfo} */
-    const info = await invoke("open_epub", { path });
-    epubTotal = info.total;
-    epubChapters = info.chapters;
-    pageInput = 1;
-    drawerOpen = true;
-    await loadPage(0);
-  }
+    if (tab.kind === "epub") {
+      /** @type {EpubInfo} */
+      const info = await invoke("open_epub", { id: tab.id, path: tab.path });
+      if (!tabs.some((item) => item.id === tab.id)) return;
+      tab.epubTotal = info.total;
+      tab.epubChapters = info.chapters;
+      await loadPage(tab, 0);
+      return;
+    }
 
-  /** @param {string} path */
-  async function openMarkdown(path) {
-    resetView();
     /** @type {PageData} */
-    const doc = await invoke("open_markdown", { path });
-    mdHtml = injectResources(doc.html, doc.resources);
-    mdLoaded = true;
+    const doc = await invoke("open_markdown", { path: tab.path });
+    if (!tabs.some((item) => item.id === tab.id)) return;
+    renderHtml(tab, {
+      html: `<style>${MARKDOWN_STYLE}</style><link rel="stylesheet" href="/katex/katex.min.css">${renderMathHtml(doc.html)}`,
+      resources: doc.resources,
+    });
   }
 
-  /** @param {number} index */
-  async function fetchPage(index) {
+  /** @param {string} id */
+  function closeTab(id) {
+    const index = tabs.findIndex((tab) => tab.id === id);
+    if (index < 0) return;
+
+    const tab = tabs[index];
+    releaseUrls(tab);
+    if (tab.kind === "epub") {
+      invoke("close_epub", { id: tab.id }).catch(() => {});
+    }
+
+    tabs.splice(index, 1);
+    if (activeId === id) {
+      activeId = tabs[Math.min(index, tabs.length - 1)]?.id ?? "";
+    }
+  }
+
+  /**
+   * @param {Tab} tab
+   * @param {number} index
+   */
+  async function fetchPage(tab, index) {
     /** @type {PageData | undefined} */
-    let page = pageCache.get(index);
+    let page = tab.pageCache.get(index);
     if (!page) {
-      page = /** @type {PageData} */ (await invoke("get_epub_page", { index }));
-      pageCache.set(index, page);
+      page = /** @type {PageData} */ (
+        await invoke("get_epub_page", { id: tab.id, index })
+      );
+      tab.pageCache.set(index, page);
     }
     return page;
   }
 
   /**
+   * @param {Tab} tab
    * @param {number} index
    * @param {string} [anchor]
    */
-  async function loadPage(index, anchor = "") {
-    if (index < 0 || index >= epubTotal) return;
+  async function loadPage(tab, index, anchor = "") {
+    if (index < 0 || index >= tab.epubTotal) return;
 
-    const page = await fetchPage(index);
-    revokeResources();
-    pendingAnchor = anchor;
-    epubHtml = injectResources(page.html, page.resources);
-    epubIndex = index;
-    pageInput = index + 1;
+    const page = await fetchPage(tab, index);
+    if (!tabs.some((item) => item.id === tab.id)) return;
+
+    tab.anchor = anchor;
+    renderHtml(tab, page);
+    tab.epubIndex = index;
+    tab.pageInput = index + 1;
 
     for (const next of [index - 1, index + 1]) {
-      if (next >= 0 && next < epubTotal && !pageCache.has(next)) {
-        fetchPage(next).catch(() => {});
+      if (next >= 0 && next < tab.epubTotal && !tab.pageCache.has(next)) {
+        fetchPage(tab, next).catch(() => {});
       }
     }
   }
 
-  function goToPage() {
-    if (!Number.isInteger(pageInput) || pageInput < 1 || pageInput > epubTotal) {
-      pageInput = epubIndex + 1;
+  /** @param {Tab} tab */
+  function goToPage(tab) {
+    if (!Number.isInteger(tab.pageInput) || tab.pageInput < 1 || tab.pageInput > tab.epubTotal) {
+      tab.pageInput = tab.epubIndex + 1;
       return;
     }
-    loadPage(pageInput - 1);
+    loadPage(tab, tab.pageInput - 1);
   }
 
-  /** @param {KeyboardEvent} event */
-  function onPageKey(event) {
+  /**
+   * @param {Tab} tab
+   * @param {Event} event
+   */
+  function onPageInput(tab, event) {
+    tab.pageInput = Number(/** @type {HTMLInputElement} */ (event.currentTarget).value);
+  }
+
+  /**
+   * @param {Tab} tab
+   * @param {KeyboardEvent} event
+   */
+  function onPageKey(tab, event) {
     if (event.key === "Enter") {
       event.preventDefault();
-      goToPage();
+      goToPage(tab);
     }
   }
 
-  function onFrameLoad() {
-    const doc = epubFrame?.contentDocument;
+  /** @param {Tab} tab */
+  function onFrameLoad(tab) {
+    const doc = tab.frame?.contentDocument;
     if (!doc) return;
 
-    doc.addEventListener("click", (event) => onFrameClick(event, doc));
+    doc.addEventListener("click", (event) => onFrameClick(event, doc, tab));
 
-    if (pendingAnchor) {
-      doc.getElementById(pendingAnchor)?.scrollIntoView();
-      pendingAnchor = "";
+    if (tab.anchor) {
+      doc.getElementById(tab.anchor)?.scrollIntoView();
+      tab.anchor = "";
     }
   }
 
   /**
    * @param {MouseEvent} event
    * @param {Document} doc
+   * @param {Tab} tab
    */
-  async function onFrameClick(event, doc) {
+  async function onFrameClick(event, doc, tab) {
     const target = event.target;
     if (!target || /** @type {Node} */ (target).nodeType !== 1) return;
 
@@ -197,15 +352,19 @@
     }
 
     /** @type {{ index: number, anchor: string | null } | null} */
-    const linkTarget = await invoke("resolve_epub_link", { href, from: epubIndex });
+    const linkTarget = await invoke("resolve_epub_link", {
+      id: tab.id,
+      href,
+      from: tab.epubIndex,
+    });
     if (!linkTarget) return;
 
-    if (linkTarget.index === epubIndex) {
+    if (linkTarget.index === tab.epubIndex) {
       if (linkTarget.anchor) doc.getElementById(linkTarget.anchor)?.scrollIntoView();
       return;
     }
 
-    await loadPage(linkTarget.index, linkTarget.anchor ?? "");
+    await loadPage(tab, linkTarget.index, linkTarget.anchor ?? "");
   }
 </script>
 
@@ -227,37 +386,53 @@
       </svg>
       打开文件
     </button>
+
+    <div class="tabs">
+      {#each tabs as tab (tab.id)}
+        <div class="tab" class:active={tab.id === activeId}>
+          <button class="tab-main" title={tab.path} onclick={() => (activeId = tab.id)}>
+            {tab.name}
+          </button>
+          <button class="tab-close" title="关闭" onclick={() => closeTab(tab.id)}>×</button>
+        </div>
+      {/each}
+    </div>
   </header>
 
-  {#if epubTotal > 0}
-    <div class="pager">
-      <button class="icon-btn" title="目录" onclick={() => (drawerOpen = !drawerOpen)}>☰</button>
-      <button onclick={() => loadPage(epubIndex - 1)} disabled={epubIndex === 0}>上一页</button>
-      <div class="page-box">
-        <input
-          class="page-input"
-          type="number"
-          min="1"
-          max={epubTotal}
-          bind:value={pageInput}
-          onkeydown={onPageKey}
-        />
-        <span>/ {epubTotal}</span>
+  {#if activeTab?.kind === "epub"}
+    {@const epubTab = activeTab}
+    {#if epubTab.epubTotal > 0}
+      <div class="pager">
+        <button class="icon-btn" title="目录" onclick={() => (drawerOpen = !drawerOpen)}>☰</button>
+        <button onclick={() => loadPage(epubTab, epubTab.epubIndex - 1)} disabled={epubTab.epubIndex === 0}>上一页</button>
+        <div class="page-box">
+          <input
+            class="page-input"
+            type="number"
+            min="1"
+            max={epubTab.epubTotal}
+            value={epubTab.pageInput}
+            oninput={(event) => onPageInput(epubTab, event)}
+            onkeydown={(event) => onPageKey(epubTab, event)}
+          />
+          <span>/ {epubTab.epubTotal}</span>
+        </div>
+        <button onclick={() => loadPage(epubTab, epubTab.epubIndex + 1)} disabled={epubTab.epubIndex === epubTab.epubTotal - 1}>下一页</button>
       </div>
-      <button onclick={() => loadPage(epubIndex + 1)} disabled={epubIndex === epubTotal - 1}>下一页</button>
-    </div>
+    {/if}
   {/if}
 
   <div class="content">
-    {#if epubTotal > 0}
+    {#if activeTab?.kind === "epub" && activeTab.epubTotal > 0}
+      {@const epubTab = activeTab}
       <aside class="drawer" class:closed={!drawerOpen}>
         <div class="drawer-inner">
-          {#each epubChapters as title, i}
+          {#each epubTab.epubChapters as title, i}
             <button
               class="chapter"
-              class:active={i === epubIndex}
+              class:active={i === epubTab.epubIndex}
               title={title}
-              onclick={() => loadPage(i)}
+              onclick={() => loadPage(epubTab, i)}
             >
               {title}
             </button>
@@ -267,19 +442,23 @@
     {/if}
 
     <main>
-      {#if pdfUrl}
-        <embed src={pdfUrl} type="application/pdf" class="viewer" />
-      {:else if epubTotal > 0}
-        <iframe
-          bind:this={epubFrame}
-          onload={onFrameLoad}
-          srcdoc={epubHtml}
-          title="EPUB"
-          class="viewer"
-        ></iframe>
-      {:else if mdLoaded}
-        <iframe srcdoc={mdHtml} title="Markdown" class="viewer"></iframe>
-      {/if}
+      {#each tabs as tab (tab.id)}
+        <div class="viewer-layer" class:active={tab.id === activeId}>
+          {#if tab.kind === "pdf" && tab.pdfUrl}
+            <embed src={tab.pdfUrl} type="application/pdf" class="viewer" />
+          {:else if tab.kind === "epub" && tab.html}
+            <iframe
+              bind:this={tab.frame}
+              onload={() => onFrameLoad(tab)}
+              srcdoc={tab.html}
+              title={tab.name}
+              class="viewer"
+            ></iframe>
+          {:else if tab.kind === "md" && tab.html}
+            <iframe srcdoc={tab.html} title={tab.name} class="viewer"></iframe>
+          {/if}
+        </div>
+      {/each}
     </main>
   </div>
 </div>
@@ -313,12 +492,14 @@
     flex: none;
     display: flex;
     align-items: center;
+    gap: 6px;
     padding: 0 10px;
     background: #ffffff;
     border-bottom: 1px solid #e7e5e4;
   }
 
   .open-btn {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -334,6 +515,66 @@
 
   .open-btn:hover {
     background: #f5f5f4;
+  }
+
+  .tabs {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+  }
+
+  .tab {
+    flex: none;
+    display: flex;
+    align-items: center;
+    max-width: 220px;
+    height: 32px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+  }
+
+  .tab.active {
+    background: #eef2ff;
+    border-color: #c7d2fe;
+  }
+
+  .tab-main {
+    max-width: 170px;
+    padding: 5px 8px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .tab.active .tab-main {
+    color: #3730a3;
+  }
+
+  .tab-close {
+    padding: 2px 7px;
+    margin-right: 3px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: #78716c;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .tab-close:hover {
+    background: #e0e7ff;
+    color: #3730a3;
   }
 
   .pager {
@@ -454,6 +695,19 @@
     flex: 1;
     min-width: 0;
     min-height: 0;
+    position: relative;
+  }
+
+  .viewer-layer {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .viewer-layer.active {
+    visibility: visible;
+    pointer-events: auto;
   }
 
   .viewer {

@@ -45,7 +45,7 @@ struct LoadedEpub {
 }
 
 struct EpubState {
-    epub: Mutex<Option<LoadedEpub>>,
+    books: Mutex<HashMap<String, LoadedEpub>>,
 }
 
 fn mime_from_path(path: &str) -> String {
@@ -130,8 +130,8 @@ fn resolve_href(base: &str, rel: &str) -> String {
 }
 
 // 对比用：固定字符数分页函数暂时停用（下面调用处已注释）。
-// 恢复时取消 `open_epub` / `get_epub_page` 里的分页注释，并把 state 改回
-// `Mutex<Option<LoadedEpub>>`，其中 LoadedEpub { epub, pages: Vec<String> }。
+// 恢复时取消 `open_epub` / `get_epub_page` 里的分页注释，并把 `LoadedEpub`
+// 改为 `{ epub, pages: Vec<String> }`。
 #[allow(dead_code)]
 fn split_html(html: &str, target: usize) -> Vec<String> {
     const CUTS: [&str; 9] = [
@@ -240,13 +240,61 @@ fn allow_asset(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn protect_display_math(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_math = false;
+    let mut fence: Option<&str> = None;
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            out.push_str(line);
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(if trimmed.starts_with("```") { "```" } else { "~~~" });
+            out.push_str(line);
+            continue;
+        }
+
+        if in_math {
+            let content = line.trim_end_matches(|c| c == '\r' || c == '\n');
+            let t = content.trim();
+            if !t.is_empty()
+                && (t.chars().all(|c| c == '=') || t.chars().all(|c| c == '-'))
+            {
+                out.push('{');
+                out.push_str(t);
+                out.push_str("}\n");
+            } else {
+                out.push_str(line);
+            }
+            if line.contains("$$") {
+                in_math = false;
+            }
+        } else {
+            out.push_str(line);
+            if line.matches("$$").count() % 2 == 1 {
+                in_math = true;
+            }
+        }
+    }
+
+    out
+}
+
 #[tauri::command]
 fn open_markdown(path: String) -> Result<PageData, String> {
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = protect_display_math(&text);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_MATH);
     let parser = Parser::new_ext(&text, options);
     let mut html = String::new();
     cmark_html::push_html(&mut html, parser);
@@ -279,7 +327,7 @@ fn open_markdown(path: String) -> Result<PageData, String> {
 }
 
 #[tauri::command]
-fn open_epub(path: String, state: State<'_, EpubState>) -> Result<EpubInfo, String> {
+fn open_epub(id: String, path: String, state: State<'_, EpubState>) -> Result<EpubInfo, String> {
     let epub = Epub::open(path.as_str()).map_err(|e| e.to_string())?;
     let labels = toc_labels(&epub);
     let mut chapters = Vec::new();
@@ -300,7 +348,11 @@ fn open_epub(path: String, state: State<'_, EpubState>) -> Result<EpubInfo, Stri
 
     let total = chapters.len();
     let titles: Vec<String> = chapters.iter().map(|c| c.title.clone()).collect();
-    *state.epub.lock().map_err(|e| e.to_string())? = Some(LoadedEpub { epub, chapters });
+    state
+        .books
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(id, LoadedEpub { epub, chapters });
     Ok(EpubInfo {
         total,
         chapters: titles,
@@ -308,11 +360,19 @@ fn open_epub(path: String, state: State<'_, EpubState>) -> Result<EpubInfo, Stri
 }
 
 #[tauri::command]
-fn get_epub_page(index: usize, state: State<'_, EpubState>) -> Result<PageData, String> {
-    let guard = state.epub.lock().map_err(|e| e.to_string())?;
-    let loaded = guard
-        .as_ref()
-        .ok_or_else(|| "No EPUB opened".to_string())?;
+fn close_epub(id: String, state: State<'_, EpubState>) -> Result<(), String> {
+    state.books.lock().map_err(|e| e.to_string())?.remove(&id);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_epub_page(
+    id: String,
+    index: usize,
+    state: State<'_, EpubState>,
+) -> Result<PageData, String> {
+    let guard = state.books.lock().map_err(|e| e.to_string())?;
+    let loaded = guard.get(&id).ok_or_else(|| "EPUB not opened".to_string())?;
     let chapter = loaded
         .chapters
         .get(index)
@@ -336,14 +396,13 @@ fn get_epub_page(index: usize, state: State<'_, EpubState>) -> Result<PageData, 
 
 #[tauri::command]
 fn resolve_epub_link(
+    id: String,
     href: String,
     from: usize,
     state: State<'_, EpubState>,
 ) -> Result<Option<LinkTarget>, String> {
-    let guard = state.epub.lock().map_err(|e| e.to_string())?;
-    let loaded = guard
-        .as_ref()
-        .ok_or_else(|| "No EPUB opened".to_string())?;
+    let guard = state.books.lock().map_err(|e| e.to_string())?;
+    let loaded = guard.get(&id).ok_or_else(|| "EPUB not opened".to_string())?;
 
     let mut parts = href.splitn(2, '#');
     let path = parts.next().unwrap_or("");
@@ -376,7 +435,7 @@ fn resolve_epub_link(
 pub fn run() {
     tauri::Builder::default()
         .manage(EpubState {
-            epub: Mutex::new(None),
+            books: Mutex::new(HashMap::new()),
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -385,6 +444,7 @@ pub fn run() {
             allow_asset,
             open_markdown,
             open_epub,
+            close_epub,
             get_epub_page,
             resolve_epub_link
         ])
