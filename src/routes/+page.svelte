@@ -1,7 +1,9 @@
 <script>
   import { convertFileSrc, invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import katex from "katex";
+  import { onMount } from "svelte";
 
   const MARKDOWN_STYLE = `
     :root { color-scheme: light; }
@@ -15,6 +17,7 @@
     }
     h1, h2, h3 { line-height: 1.3; }
     a { color: #4f46e5; }
+    a img { pointer-events: none; }
     blockquote {
       margin: 16px 0;
       padding: 4px 16px;
@@ -66,8 +69,24 @@
   `;
 
   /** @param {string} html */
-  function renderMathHtml(html) {
+  function renderMarkdownHtml(html) {
     const dom = new DOMParser().parseFromString(html, "text/html");
+
+    dom.querySelectorAll("a").forEach((a) => {
+      const href = a.getAttribute("href") ?? "";
+      const hasImage = !!a.querySelector("img");
+      const text = a.textContent?.trim() ?? "";
+      if (hasImage && text === "") {
+        a.replaceWith(...Array.from(a.childNodes));
+        return;
+      }
+      if (href && !href.startsWith("#")) {
+        a.setAttribute("data-reader-link", href);
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+      }
+    });
+
     dom.querySelectorAll(".math-inline, .math-display").forEach((el) => {
       const display = el.classList.contains("math-display");
       const tex = (el.textContent ?? "").replace(
@@ -178,13 +197,8 @@
     tab.urls = result.urls;
   }
 
-  async function openFile() {
-    const path = await open({
-      multiple: false,
-      filters: [{ name: "支持的格式", extensions: ["pdf", "epub", "md", "markdown"] }],
-    });
-    if (typeof path !== "string") return;
-
+  /** @param {string} path */
+  async function openPath(path) {
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
     /** @type {Kind | undefined} */
     let kind;
@@ -205,6 +219,22 @@
       closeTab(tab.id);
     }
   }
+
+  async function openFile() {
+    const path = await open({
+      multiple: false,
+      filters: [{ name: "支持的格式", extensions: ["pdf", "epub", "md", "markdown"] }],
+    });
+    if (typeof path !== "string") return;
+    await openPath(path);
+  }
+
+  onMount(() => {
+    (async () => {
+      const files = /** @type {string[]} */ (await invoke("take_initial_files"));
+      for (const path of files) openPath(path);
+    })().catch((error) => console.error(error));
+  });
 
   /** @param {Tab} tab */
   async function openTab(tab) {
@@ -228,7 +258,7 @@
     const doc = await invoke("open_markdown", { path: tab.path });
     if (!tabs.some((item) => item.id === tab.id)) return;
     renderHtml(tab, {
-      html: `<style>${MARKDOWN_STYLE}</style><link rel="stylesheet" href="/katex/katex.min.css">${renderMathHtml(doc.html)}`,
+      html: `<style>${MARKDOWN_STYLE}</style><link rel="stylesheet" href="/katex/katex.min.css">${renderMarkdownHtml(doc.html)}`,
       resources: doc.resources,
     });
   }
@@ -322,11 +352,35 @@
     const doc = tab.frame?.contentDocument;
     if (!doc) return;
 
+    if (tab.kind === "md") {
+      doc.addEventListener("click", onMarkdownClick);
+      return;
+    }
+
     doc.addEventListener("click", (event) => onFrameClick(event, doc, tab));
 
     if (tab.anchor) {
       doc.getElementById(tab.anchor)?.scrollIntoView();
       tab.anchor = "";
+    }
+  }
+
+  /** @param {MouseEvent} event */
+  async function onMarkdownClick(event) {
+    const target = event.target;
+    if (!target || /** @type {Node} */ (target).nodeType !== 1) return;
+
+    const link = /** @type {Element} */ (target).closest("a[data-reader-link]");
+    if (!link) return;
+
+    event.preventDefault();
+    const href = link.getAttribute("data-reader-link");
+    if (!href) return;
+
+    try {
+      await openUrl(href);
+    } catch (error) {
+      console.error(error);
     }
   }
 
@@ -343,7 +397,23 @@
     if (!link) return;
 
     const href = link.getAttribute("href");
-    if (!href || /^(https?:|mailto:|data:|javascript:)/i.test(href)) return;
+    if (!href) return;
+
+    if (/^(https?:|mailto:)/i.test(href)) {
+      event.preventDefault();
+      try {
+        await openUrl(href);
+      } catch (error) {
+        console.error(error);
+      }
+      return;
+    }
+
+    if (/^(data:|javascript:)/i.test(href)) {
+      event.preventDefault();
+      return;
+    }
+
     event.preventDefault();
 
     if (href.startsWith("#")) {
@@ -455,7 +525,13 @@
               class="viewer"
             ></iframe>
           {:else if tab.kind === "md" && tab.html}
-            <iframe srcdoc={tab.html} title={tab.name} class="viewer"></iframe>
+            <iframe
+              bind:this={tab.frame}
+              onload={() => onFrameLoad(tab)}
+              srcdoc={tab.html}
+              title={tab.name}
+              class="viewer"
+            ></iframe>
           {/if}
         </div>
       {/each}

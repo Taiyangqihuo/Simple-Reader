@@ -48,6 +48,31 @@ struct EpubState {
     books: Mutex<HashMap<String, LoadedEpub>>,
 }
 
+struct InitialFiles {
+    files: Mutex<Vec<String>>,
+}
+
+fn initial_files_from_args() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .filter_map(|arg| {
+            let path = PathBuf::from(arg);
+            if !path.is_file() {
+                return None;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())?;
+            if matches!(ext.as_str(), "pdf" | "epub" | "md" | "markdown") {
+                Some(path.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn mime_from_path(path: &str) -> String {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -431,11 +456,20 @@ fn resolve_epub_link(
         .map(|index| LinkTarget { index, anchor }))
 }
 
+#[tauri::command]
+fn take_initial_files(state: State<'_, InitialFiles>) -> Result<Vec<String>, String> {
+    let mut files = state.files.lock().map_err(|e| e.to_string())?;
+    Ok(std::mem::take(&mut *files))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(EpubState {
             books: Mutex::new(HashMap::new()),
+        })
+        .manage(InitialFiles {
+            files: Mutex::new(initial_files_from_args()),
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -446,7 +480,8 @@ pub fn run() {
             open_epub,
             close_epub,
             get_epub_page,
-            resolve_epub_link
+            resolve_epub_link,
+            take_initial_files
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
