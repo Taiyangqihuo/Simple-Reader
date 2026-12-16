@@ -1,5 +1,6 @@
 <script>
   import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import katex from "katex";
@@ -230,10 +231,35 @@
   }
 
   onMount(() => {
+    const appWindow = getCurrentWindow();
+    let shown = false;
+    const show = async () => {
+      if (shown) return;
+      shown = true;
+      try {
+        await appWindow.show();
+        await appWindow.setFocus();
+      } catch (error) {
+        console.error(error);
+      }
+    };
+
+    let secondRaf = 0;
+    const firstRaf = requestAnimationFrame(() => {
+      secondRaf = requestAnimationFrame(show);
+    });
+    const fallback = setTimeout(show, 500);
+
     (async () => {
       const files = /** @type {string[]} */ (await invoke("take_initial_files"));
       for (const path of files) openPath(path);
     })().catch((error) => console.error(error));
+
+    return () => {
+      cancelAnimationFrame(firstRaf);
+      cancelAnimationFrame(secondRaf);
+      clearTimeout(fallback);
+    };
   });
 
   /** @param {Tab} tab */
