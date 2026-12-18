@@ -97,7 +97,7 @@ fn refs_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:src|href)\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')]+)["']?\s*\)|@import\s+["']([^"']+)["']"#,
+            r#"(?i)(?:^|\s)src\s*=\s*["']([^"']+)["']|url\(\s*["']?([^"')]+)["']?\s*\)|@import\s+["']([^"']+)["']"#,
         )
         .unwrap()
     })
@@ -122,6 +122,10 @@ fn skippable(href: &str) -> bool {
         || href.starts_with("https://")
         || href.starts_with("data:")
         || href.starts_with("mailto:")
+        || href.starts_with("file:")
+        || href.starts_with("tauri:")
+        || href.starts_with("blob:")
+        || href.starts_with("//")
         || href.ends_with(".xhtml")
         || href.ends_with(".html")
 }
@@ -340,7 +344,9 @@ fn open_markdown(path: String) -> Result<PageData, String> {
         if !seen.insert(key.clone()) {
             continue;
         }
-        let bytes = fs::read(&full).map_err(|e| e.to_string())?;
+        let Ok(bytes) = fs::read(&full) else {
+            continue;
+        };
         resources.push(Resource {
             href,
             mime: mime_from_path(&key),

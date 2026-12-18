@@ -120,6 +120,7 @@
   let tabs = $state(/** @type {Tab[]} */ ([]));
   let activeId = $state("");
   let drawerOpen = $state(true);
+  let errorMessage = $state("");
   let nextId = 1;
 
   /** @type {Tab | undefined} */
@@ -200,6 +201,7 @@
 
   /** @param {string} path */
   async function openPath(path) {
+    errorMessage = "";
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
     /** @type {Kind | undefined} */
     let kind;
@@ -217,6 +219,8 @@
       await openTab(tab);
     } catch (error) {
       console.error(error);
+      const message = error instanceof Error ? error.message : String(error);
+      errorMessage = `无法打开「${name}」：${message}`;
       closeTab(tab.id);
     }
   }
@@ -495,6 +499,13 @@
     </div>
   </header>
 
+  {#if errorMessage}
+    <div class="error-banner" role="alert">
+      <span>{errorMessage}</span>
+      <button class="error-close" aria-label="关闭错误提示" onclick={() => (errorMessage = "")}>×</button>
+    </div>
+  {/if}
+
   {#if activeTab?.kind === "epub"}
     {@const epubTab = activeTab}
     {#if epubTab.epubTotal > 0}
@@ -598,6 +609,32 @@
     padding: 0 10px;
     background: #ffffff;
     border-bottom: 1px solid #e7e5e4;
+  }
+
+  .error-banner {
+    flex: none;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    background: #fef2f2;
+    border-bottom: 1px solid #fecaca;
+    color: #991b1b;
+    font-size: 13px;
+    line-height: 1.5;
+    word-break: break-word;
+  }
+
+  .error-close {
+    flex: none;
+    padding: 0 2px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
   }
 
   .open-btn {
